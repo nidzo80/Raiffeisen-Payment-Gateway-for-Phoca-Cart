@@ -183,6 +183,8 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
     /**
      * Kupac se vratio sa payment forme (success / fail / cancel URL).
      *
+     * Browser povratak NIJE dokaz placanja: sve se provjerava kod RaiAccept API-ja.
+     *
      * @since 1.0.0
      */
     public function onPCPafterRecievePayment(int $mid, array &$message, array $eventData): void
@@ -192,19 +194,13 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
         }
 
         $input          = $this->getApplication()->getInput();
-        $redirectStatus = $input->get('redirect_status', '');
+        $redirectStatus = (string) $input->get('redirect_status', '');
         $orderId        = (int) $input->get('orderId', 0);
-        $paymentId      = (int) $input->get('pid', 0);
+        $orderToken     = (string) $input->get('ot', '', 'string');
 
         if ($redirectStatus === 'cancel' || $redirectStatus === 'failed') {
-            // Postavljamo status ordera na canceled/failed
-            if ($orderId > 0 && $paymentId > 0) {
-                $statuses = $this->getOrderStatuses($paymentId);
-                $statusId = $redirectStatus === 'cancel'
-                    ? $statuses['canceled']
-                    : $statuses['failed'];
-                ShopHelper::setOrderStatus($orderId, $statusId,
-                    strtoupper($redirectStatus));
+            if ($orderId > 0) {
+                $this->handleReturnFailure($orderId, $redirectStatus, $orderToken);
             }
 
             $this->getApplication()->redirect(
@@ -214,10 +210,11 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
             return;
         }
 
-        // SUCCESS: praznimo korpu i redirektujemo.
-        // Status postavlja ISKLJUČIVO webhook - izbjegavamo dupli email.
-        // Ako webhook ne stigne (dev server), koristiti rai_check.php za ručno postavljanje.
-        ShopHelper::emptyCart();
+        // SUCCESS: korpu praznimo tek kad RaiAccept API potvrdi da je order placen.
+        // Status ordera postavlja iskljucivo webhook (izbjegavamo dupli email).
+        if ($orderId > 0 && $this->isPaidAtRaiAccept($orderId)) {
+            ShopHelper::emptyCart();
+        }
     }
 
     /**
@@ -227,27 +224,42 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
      */
     public function onPCPonPaymentWebhook(int $pid, array $eventData): void
     {
-        http_response_code(200);
+        $isPost = $this->isPostRequest();
 
         // Fallback: ako pluginname nije postavljen (stari URL bez &type=),
         // provjeravamo da li je RaiAccept payload po strukturi
         if (!$this->isMyPlugin($eventData)) {
+            if (!$isPost) {
+                return;
+            }
+
+            http_response_code(200);
+
             $rawInput = @file_get_contents('php://input');
             $rawInput = ($rawInput !== false) ? $rawInput : '';
             $testData = json_decode($rawInput, true);
 
-            // Ako payload ima RaiAccept strukturu (transaction + order), obrađujemo ga
+            // Ako payload ima RaiAccept strukturu (transaction + order), obradjujemo ga
+            // (processWebhook sve provjerava kod RaiAccept API-ja)
             if (!empty($testData['transaction']['transactionId']) && !empty($testData['order']['orderIdentification'])) {
                 $this->processWebhook($pid, $rawInput);
             }
             return;
         }
 
+        // RaiAccept webhook je uvijek POST
+        if (!$isPost) {
+            http_response_code(405);
+            return;
+        }
+
+        http_response_code(200);
+
         // emptyCart u try/catch - webhook nema korisnicku sesiju pa moze baciti exception
         try { ShopHelper::emptyCart(); } catch (\Throwable $e) {}
 
         $payload = @file_get_contents('php://input');
-        $payload  = ($payload !== false) ? $payload : '';
+        $payload = ($payload !== false) ? $payload : '';
 
         if (empty($payload)) {
             ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook', 0, 'Empty payload');
@@ -264,14 +276,18 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
      */
     public function onPCPbeforeCheckPayment(int $pid, array $eventData): void
     {
-
         if (!$this->isMyPlugin($eventData)) {
+            return;
+        }
+
+        if (!$this->isPostRequest()) {
+            http_response_code(405);
             return;
         }
 
         http_response_code(200);
 
-        ShopHelper::emptyCart();
+        try { ShopHelper::emptyCart(); } catch (\Throwable $e) {}
 
         $payload = @file_get_contents('php://input');
 
@@ -288,7 +304,218 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
     // -------------------------------------------------------------------------
 
     /**
+     * Statusi RaiAccept ordera koji znace da je order placen (barem jednom).
+     */
+    private const PAID_STATES = ['PAID', 'PARTIALLY_REFUNDED', 'FULLY_REFUNDED'];
+
+    /**
+     * Da li je trenutni request HTTP POST.
+     *
+     * @since 1.3.0
+     */
+    private function isPostRequest(): bool
+    {
+        return strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? '')) === 'POST';
+    }
+
+    /**
+     * Ucitava order iz baze i vraca kontekst SAMO ako je to RaiAccept order
+     * (params_payment.method = raiaccept) koji ima sacuvan rai_order_id.
+     *
+     * @since 1.3.0
+     */
+    private function loadOrderContext(int $orderId): ?array
+    {
+        if ($orderId < 1) {
+            return null;
+        }
+
+        try {
+            $db  = \Joomla\CMS\Factory::getContainer()->get(\Joomla\Database\DatabaseInterface::class);
+            $row = $db->setQuery(
+                $db->getQuery(true)
+                   ->select('*')
+                   ->from('#__phocacart_orders')
+                   ->where('id = ' . $orderId)
+            )->loadObject();
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        if (!$row) {
+            return null;
+        }
+
+        $pd = !empty($row->params_payment) ? json_decode($row->params_payment, true) : [];
+
+        if (!is_array($pd) || ($pd['method'] ?? '') !== $this->name) {
+            return null;
+        }
+
+        $rai        = (array) ($pd[$this->name] ?? []);
+        $raiOrderId = (string) ($rai['rai_order_id'] ?? '');
+
+        if ($raiOrderId === '') {
+            return null;
+        }
+
+        return [
+            'pid'        => (int) ($row->payment_id ?? 0),
+            'statusId'   => (int) ($row->status_id ?? 0),
+            'orderToken' => (string) ($row->order_token ?? ''),
+            'raiOrderId' => $raiOrderId,
+            'rai'        => $rai,
+        ];
+    }
+
+    /**
+     * Trenutni status_id ordera iz baze.
+     *
+     * @since 1.3.0
+     */
+    private function getOrderStatusId(int $orderId): int
+    {
+        $db = \Joomla\CMS\Factory::getContainer()->get(\Joomla\Database\DatabaseInterface::class);
+
+        return (int) $db->setQuery(
+            $db->getQuery(true)
+               ->select('status_id')
+               ->from('#__phocacart_orders')
+               ->where('id = ' . $orderId)
+        )->loadResult();
+    }
+
+    /**
+     * Provjerava kod RaiAccept API-ja da li je order placen.
+     *
+     * @since 1.3.0
+     */
+    private function isPaidAtRaiAccept(int $orderId): bool
+    {
+        $ctx = $this->loadOrderContext($orderId);
+
+        if ($ctx === null) {
+            return false;
+        }
+
+        try {
+            $apiHelper = new ApiHelper($this->getCredentials($ctx['pid']));
+            $token     = $apiHelper->authenticate();
+            $info      = $apiHelper->getOrderStatus($token, $ctx['raiOrderId']);
+        } catch (\Throwable $e) {
+            ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR return verify', $orderId, $e->getMessage());
+            return false;
+        }
+
+        return in_array((string) ($info['status'] ?? ''), self::PAID_STATES, true);
+    }
+
+    /**
+     * Povratak sa cancel/fail URL-a. Status se mijenja samo ako:
+     *  - order token iz URL-a odgovara orderu (URL nije moguce pogoditi),
+     *  - order nije vec placen/refundiran,
+     *  - RaiAccept API ne potvrdjuje da je order placen.
+     *
+     * @since 1.3.0
+     */
+    private function handleReturnFailure(int $orderId, string $redirectStatus, string $orderToken): void
+    {
+        $ctx = $this->loadOrderContext($orderId);
+
+        if ($ctx === null
+            || $ctx['orderToken'] === ''
+            || $orderToken === ''
+            || !hash_equals($ctx['orderToken'], $orderToken)
+        ) {
+            return;
+        }
+
+        $statuses = $this->getOrderStatuses($ctx['pid']);
+        $targetId = $redirectStatus === 'cancel' ? $statuses['canceled'] : $statuses['failed'];
+
+        $protected = [$statuses['completed'], $statuses['refunded'], $statuses['part_refunded']];
+
+        if (in_array($ctx['statusId'], $protected, true) || $ctx['statusId'] === $targetId) {
+            return;
+        }
+
+        try {
+            $apiHelper = new ApiHelper($this->getCredentials($ctx['pid']));
+            $token     = $apiHelper->authenticate();
+            $info      = $apiHelper->getOrderStatus($token, $ctx['raiOrderId']);
+        } catch (\Throwable $e) {
+            ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR return verify', $orderId, $e->getMessage());
+            return;
+        }
+
+        if (in_array((string) ($info['status'] ?? ''), self::PAID_STATES, true)) {
+            return;
+        }
+
+        ShopHelper::setOrderStatus($orderId, $targetId, strtoupper($redirectStatus));
+    }
+
+    /**
+     * Belezi refund (idempotentno). Vraca false ako je taj refund vec obradjen
+     * (dupli webhook ili refund izdat iz admina), true ako je upisan sada.
+     *
+     * @since 1.3.0
+     */
+    private function recordRefund(int $orderId, string $refundTxId, float $amount): bool
+    {
+        $pd      = ShopHelper::getPaymentData($orderId);
+        $raiData = (array) ($pd[$this->name] ?? []);
+        $ids     = (array) ($raiData['rai_refund_ids'] ?? []);
+
+        if ($refundTxId !== '') {
+            if (in_array($refundTxId, $ids, true)) {
+                return false;
+            }
+            $ids[] = $refundTxId;
+        }
+
+        ShopHelper::saveInternalData($orderId, [
+            'rai_refund_ids'      => $ids,
+            'rai_refunded_amount' => round((float) ($raiData['rai_refunded_amount'] ?? 0) + $amount, 2),
+            'rai_refund_trans_id' => $refundTxId,
+        ], $this->name);
+
+        return true;
+    }
+
+    /**
+     * Poredi iznos i valutu transakcije (iz RaiAccept API-ja) sa ukupnim iznosom ordera.
+     *
+     * @since 1.3.0
+     */
+    private function amountMatchesOrder(int $orderId, array $tx): bool
+    {
+        try {
+            $expected = ShopHelper::getOrderAmount($orderId);
+        } catch (\Throwable $e) {
+            ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook amount', $orderId, $e->getMessage());
+            return false;
+        }
+
+        $expectedTotal    = round((float) $expected['total'], 2);
+        $expectedCurrency = strtoupper((string) $expected['currency']);
+        $txAmount         = round((float) ($tx['transactionAmount'] ?? 0), 2);
+        $txCurrency       = strtoupper((string) ($tx['transactionCurrency'] ?? ''));
+
+        if (abs($expectedTotal - $txAmount) > 0.01 || $expectedCurrency !== $txCurrency) {
+            ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook amount mismatch', $orderId,
+                'Order: ' . $expectedTotal . ' ' . $expectedCurrency . ' / RaiAccept: ' . $txAmount . ' ' . $txCurrency);
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
      * Procesira webhook payload od RaiAccept.
+     *
+     * Payload se NE koristi kao izvor istine: order, transakcija, iznos i valuta
+     * provjeravaju se kod RaiAccept API-ja prije bilo kakve promjene stanja.
      *
      * @since 1.0.0
      */
@@ -296,20 +523,18 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
     {
         $data = json_decode($payload, true);
 
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook', 0, 'Invalid JSON payload');
             return;
         }
 
-        $merchantOrderRef  = $data['order']['invoice']['merchantOrderReference'] ?? null;
-        $transactionStatus = $data['transaction']['status'] ?? null;
-        $transactionType   = $data['transaction']['transactionType'] ?? null;
-        $transactionId     = $data['transaction']['transactionId'] ?? null;
-        $statusCode        = $data['transaction']['statusCode'] ?? null;
+        $merchantOrderRef = (string) ($data['order']['invoice']['merchantOrderReference'] ?? '');
+        $payloadRaiOrder  = (string) ($data['order']['orderIdentification'] ?? '');
+        $transactionId    = (string) ($data['transaction']['transactionId'] ?? '');
 
-        if (!$merchantOrderRef) {
+        if ($merchantOrderRef === '' || $transactionId === '') {
             ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook', 0,
-                'merchantOrderReference missing');
+                'merchantOrderReference or transactionId missing');
             return;
         }
 
@@ -334,25 +559,24 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
             return;
         }
 
-        // Odmah čuvamo transaction ID u bazi čim stigne - bez obzira na finalStatus
-        // Ovo je važno jer getOrderStatus može vratiti FULLY_REFUNDED pa ne ulazimo u PURCHASE case
-        if (!empty($transactionId) && $transactionType === 'PURCHASE') {
-            ShopHelper::saveInternalData($orderId, [
-                'rai_transaction_id' => $transactionId,
-                'rai_status_code'    => $statusCode,
-            ], $this->name);
+        // Mora biti RaiAccept order sa sacuvanim rai_order_id koji odgovara payload-u
+        $ctx = $this->loadOrderContext($orderId);
+
+        if ($ctx === null) {
+            ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook', $orderId,
+                'Order is not a RaiAccept order or has no RaiAccept order id');
+            return;
         }
 
-        // Ako Phoca Cart nije proslijedio pid (pid=0), dohvatamo ga iz baze
-        if ($pid < 1) {
-            $db     = \Joomla\CMS\Factory::getContainer()->get(\Joomla\Database\DatabaseInterface::class);
-            $pid    = (int) $db->setQuery(
-                $db->getQuery(true)
-                   ->select('payment_id')
-                   ->from('#__phocacart_orders')
-                   ->where('id = ' . (int) $orderId)
-            )->loadResult();
+        if ($payloadRaiOrder === '' || !hash_equals($ctx['raiOrderId'], $payloadRaiOrder)) {
+            ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook', $orderId,
+                'RaiAccept order id mismatch');
+            return;
         }
+
+        // Kredencijali i statusi uvijek od payment metode samog ordera (ne iz URL parametra pid)
+        $pid = $ctx['pid'];
+
         try {
             $statuses = $this->getOrderStatuses($pid);
         } catch (\Throwable $e) {
@@ -361,97 +585,156 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
             $statuses = ['completed' => 6, 'failed' => 7, 'canceled' => 3, 'refunded' => 5, 'part_refunded' => 5];
         }
 
-        // Verifikujemo finalni status direktno od API-ja
-        $paymentData = ShopHelper::getPaymentData($orderId);
-        $raiOrderId  = $paymentData[$this->name]['rai_order_id'] ?? null;
-
-        if ($raiOrderId) {
-            try {
-                $credentials = $this->getCredentials($pid);
-                $apiHelper   = new ApiHelper($credentials);
-                $token       = $apiHelper->authenticate();
-                $orderStatus = $apiHelper->getOrderStatus($token, $raiOrderId);
-                $finalStatus = $orderStatus['status'] ?? $transactionStatus;
-            } catch (Exception $e) {
-                ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook verify', $orderId,
-                    $e->getMessage());
-                $finalStatus = $transactionStatus;
-            }
-        } else {
-            $finalStatus = $transactionStatus;
-        }
-
-        if ($transactionType === 'REFUND') {
-            // Za refund koristimo transaction status (SUCCESS/FAILED)
-            // i order status (PARTIALLY_REFUNDED/FULLY_REFUNDED) odvojeno
-            $orderFinalStatus = isset($orderStatus) ? ($orderStatus['status'] ?? '') : '';
-
-            // Ako rai_transaction_id nije sačuvan (stari order), pokušavamo dohvatiti iz transakcija
-            $pd = ShopHelper::getPaymentData($orderId);
-            if (empty($pd[$this->name]['rai_transaction_id']) && !empty($raiOrderId)) {
-                try {
-                    $txList = $apiHelper->getTransactions($token, $raiOrderId);
-                    // Tražimo PURCHASE transakciju sa SUCCESS statusom
-                    foreach ((array) $txList as $tx) {
-                        $tx = (array) $tx;
-                        if (($tx['transactionType'] ?? '') === 'PURCHASE' && ($tx['status'] ?? '') === 'SUCCESS') {
-                            ShopHelper::saveInternalData($orderId, [
-                                'rai_transaction_id' => $tx['transactionId'],
-                            ], $this->name);
-                            break;
-                        }
-                    }
-                } catch (\Exception $e) {
-                    ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR refund tx recovery', $orderId, $e->getMessage());
-                }
-            }
-
-            $this->processRefundWebhook($orderId, $transactionStatus, $orderFinalStatus, $statuses, $transactionId);
+        // Verifikacija kod RaiAccept API-ja. Ako ne uspije, ne mijenjamo nista.
+        try {
+            $apiHelper    = new ApiHelper($this->getCredentials($pid));
+            $token        = $apiHelper->authenticate();
+            $orderInfo    = $apiHelper->getOrderStatus($token, $ctx['raiOrderId']);
+            $transactions = $apiHelper->getTransactions($token, $ctx['raiOrderId']);
+        } catch (\Throwable $e) {
+            ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook verify', $orderId, $e->getMessage());
             return;
         }
 
-        // Procesiranje kupovine
-        switch ($finalStatus) {
-            case 'PAID':
-            case 'SUCCESS':
-                // Čuvamo transaction ID
-                ShopHelper::saveInternalData($orderId, [
-                    'rai_transaction_id' => $transactionId,
-                    'rai_status_code'    => $statusCode,
-                ], $this->name);
+        $verifiedTx = null;
+        $purchaseTx = null;
 
-                // Postavljamo status samo ako nije već Completed
-                // (webhook može stići više puta)
-                $db = \Joomla\CMS\Factory::getContainer()->get(\Joomla\Database\DatabaseInterface::class);
-                $currentStatusId = (int) $db->setQuery(
-                    $db->getQuery(true)
-                       ->select('status_id')
-                       ->from('#__phocacart_orders')
-                       ->where('id = ' . $orderId)
-                )->loadResult();
+        foreach ((array) $transactions as $tx) {
+            $tx = (array) $tx;
 
-                if ($currentStatusId !== $statuses['completed']) {
-                    ShopHelper::setOrderStatus($orderId, $statuses['completed'], 'COMPLETED');
-                }
-                ShopHelper::addLog(1, 'Payment - RaiAccept - SUCCESS', $orderId,
-                    'Payment completed. Transaction: ' . $transactionId);
-                break;
+            if ((string) ($tx['transactionId'] ?? '') === $transactionId) {
+                $verifiedTx = $tx;
+            }
 
+            if ($purchaseTx === null
+                && ($tx['transactionType'] ?? '') === 'PURCHASE'
+                && ($tx['status'] ?? '') === 'SUCCESS'
+            ) {
+                $purchaseTx = $tx;
+            }
+        }
+
+        if ($verifiedTx === null) {
+            ShopHelper::addLog(2, 'Payment - RaiAccept - ERROR webhook', $orderId,
+                'Transaction not found at RaiAccept: ' . $transactionId);
+            return;
+        }
+
+        $orderApiStatus = (string) ($orderInfo['status'] ?? '');
+
+        // Tip i status transakcije dolaze od RaiAccept API-ja, ne iz payload-a
+        switch ((string) ($verifiedTx['transactionType'] ?? '')) {
+            case 'REFUND':
+                $this->handleVerifiedRefund($orderId, $ctx, $verifiedTx, $purchaseTx, $orderApiStatus, $statuses);
+                return;
+
+            case 'PURCHASE':
+                $this->handleVerifiedPurchase($orderId, $verifiedTx, $orderApiStatus, $statuses);
+                return;
+
+            default:
+                ShopHelper::addLog(1, 'Payment - RaiAccept - webhook ignored', $orderId,
+                    'Unsupported transaction type');
+        }
+    }
+
+    /**
+     * Obrada verifikovane PURCHASE transakcije.
+     *
+     * @since 1.3.0
+     */
+    private function handleVerifiedPurchase(int $orderId, array $tx, string $orderApiStatus, array $statuses): void
+    {
+        if (($tx['status'] ?? '') === 'SUCCESS') {
+            // Iznos i valuta moraju odgovarati ordera prije nego sto bilo sta upisemo
+            if (!$this->amountMatchesOrder($orderId, $tx)) {
+                return;
+            }
+
+            ShopHelper::saveInternalData($orderId, [
+                'rai_transaction_id' => (string) $tx['transactionId'],
+                'rai_status_code'    => (string) ($tx['statusCode'] ?? ''),
+            ], $this->name);
+
+            // Status postavljamo samo dok je RaiAccept order PAID i dok order nije vec Completed
+            // (webhook stize vise puta; kasni PURCHASE webhook nakon refunda ne smije prepisati status)
+            if ($orderApiStatus !== 'PAID') {
+                return;
+            }
+
+            if ($this->getOrderStatusId($orderId) !== $statuses['completed']) {
+                ShopHelper::setOrderStatus($orderId, $statuses['completed'], 'COMPLETED');
+            }
+
+            ShopHelper::addLog(1, 'Payment - RaiAccept - SUCCESS', $orderId,
+                'Payment completed. Transaction: ' . $tx['transactionId']);
+            return;
+        }
+
+        // Neuspjelo placanje - mapiramo na osnovu statusa RaiAccept ordera
+        switch ($orderApiStatus) {
             case 'FAILED':
-                ShopHelper::setOrderStatus($orderId, $statuses['failed'], 'FAILED');
-                ShopHelper::addLog(1, 'Payment - RaiAccept - FAILED', $orderId,
-                    'Payment failed. Status code: ' . $statusCode);
+                $targetId = $statuses['failed'];
+                $label    = 'FAILED';
                 break;
 
             case 'CANCELED':
             case 'ABANDONED':
-                ShopHelper::setOrderStatus($orderId, $statuses['canceled'], 'CANCELED');
-                ShopHelper::addLog(1, 'Payment - RaiAccept - CANCELED', $orderId,
-                    'Payment canceled.');
+                $targetId = $statuses['canceled'];
+                $label    = 'CANCELED';
                 break;
 
             default:
+                return;
         }
+
+        $current   = $this->getOrderStatusId($orderId);
+        $protected = [$statuses['completed'], $statuses['refunded'], $statuses['part_refunded']];
+
+        if (in_array($current, $protected, true) || $current === $targetId) {
+            return;
+        }
+
+        ShopHelper::setOrderStatus($orderId, $targetId, $label);
+        ShopHelper::addLog(1, 'Payment - RaiAccept - ' . $label, $orderId,
+            'Payment ' . strtolower($label) . '. Status code: ' . ($tx['statusCode'] ?? ''));
+    }
+
+    /**
+     * Obrada verifikovane REFUND transakcije (idempotentno).
+     *
+     * @since 1.3.0
+     */
+    private function handleVerifiedRefund(
+        int $orderId,
+        array $ctx,
+        array $tx,
+        ?array $purchaseTx,
+        string $orderApiStatus,
+        array $statuses
+    ): void {
+        $refundTxId = (string) $tx['transactionId'];
+
+        if (($tx['status'] ?? '') !== 'SUCCESS') {
+            ShopHelper::addLog(1, 'Payment - RaiAccept - REFUND FAILED', $orderId,
+                'Refund transaction status: ' . ($tx['status'] ?? ''));
+            return;
+        }
+
+        // Stari orderi bez sacuvanog rai_transaction_id: uzimamo ga iz RaiAccept transakcija
+        if (empty($ctx['rai']['rai_transaction_id']) && $purchaseTx !== null) {
+            ShopHelper::saveInternalData($orderId, [
+                'rai_transaction_id' => (string) $purchaseTx['transactionId'],
+            ], $this->name);
+        }
+
+        // Iznos refunda je iz RaiAccept API-ja. Ako je ovaj refund vec obradjen
+        // (dupli webhook ili refund izdat iz admina), ne radimo nista.
+        if (!$this->recordRefund($orderId, $refundTxId, (float) ($tx['transactionAmount'] ?? 0))) {
+            return;
+        }
+
+        $this->processRefundWebhook($orderId, 'SUCCESS', $orderApiStatus, $statuses, $refundTxId);
     }
 
     /**
@@ -499,8 +782,11 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
 
         $paymentId  = (int) ($order['common']->payment_id ?? 0);
         $successUrl = $baseUrl . 'index.php?option=com_phocacart&view=response&task=response.paymentrecieve&type=raiaccept&tmpl=component&orderId=' . $orderId . '&pid=' . $paymentId . '&redirect_status=success';
-        $failUrl    = $baseUrl . 'index.php?option=com_phocacart&view=response&task=response.paymentrecieve&type=raiaccept&tmpl=component&orderId=' . $orderId . '&pid=' . $paymentId . '&redirect_status=failed';
-        $cancelUrl  = $baseUrl . 'index.php?option=com_phocacart&view=response&task=response.paymentrecieve&type=raiaccept&tmpl=component&orderId=' . $orderId . '&pid=' . $paymentId . '&redirect_status=cancel';
+        // Order token na fail/cancel URL-u: sprjecava da neko tudji URL promijeni status ordera
+        $orderToken = (string) ($order['common']->order_token ?? '');
+        $tokenParam = $orderToken !== '' ? '&ot=' . urlencode($orderToken) : '';
+        $failUrl    = $baseUrl . 'index.php?option=com_phocacart&view=response&task=response.paymentrecieve&type=raiaccept&tmpl=component&orderId=' . $orderId . '&pid=' . $paymentId . '&redirect_status=failed' . $tokenParam;
+        $cancelUrl  = $baseUrl . 'index.php?option=com_phocacart&view=response&task=response.paymentrecieve&type=raiaccept&tmpl=component&orderId=' . $orderId . '&pid=' . $paymentId . '&redirect_status=cancel' . $tokenParam;
         $webhookUrl = $baseUrl . 'index.php?option=com_phocacart&view=response&task=response.paymentwebhook&type=raiaccept&pid=' . $paymentId;
 
         // Debug: logujemo $order strukturu da vidimo tačna polja
@@ -771,7 +1057,7 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
             return;
         }
 
-        $currency        = $item->currency_code ?? 'RSD';
+        $currency        = preg_replace('/[^A-Z]/', '', strtoupper((string) ($item->currency_code ?? 'RSD')));
         $rate            = (float) ($item->currency_exchange_rate ?? 1);
         $totalAmountRaw  = (float) ($item->total_amount_currency ?? 0);
         $totalAmount     = $totalAmountRaw > 0 ? $totalAmountRaw : round((float)($item->total_amount ?? 0) * $rate, 2);
@@ -816,20 +1102,19 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
             . 'headers:{"Content-Type":"application/json","X-Requested-With":"XMLHttpRequest"},'
             . 'body:JSON.stringify({'
             . 'orderId:' . $orderId . ','
-            . 'paymentId:' . $paymentId . ','
-            . 'raiOrderId:"' . $raiOrderId . '",'
-            . 'raiTransId:"' . $raiTransId . '",'
             . 'amount:a,'
-            . 'currency:"' . $currency . '",'
             . '"' . $csrfToken . '":1'
             . '})})'
             . '.then(function(r){return r.json();})'
             . '.then(function(d){'
             . 'btn.disabled=false;btn.innerHTML="&#8617; Refund";'
             . 'var msg=document.getElementById("rai-msg-' . $orderId . '");'
-            . 'if(d.success){msg.innerHTML="<span class=\'text-success\'>"+d.message+"</span>";'
-            . 'document.getElementById("rai-panel-' . $orderId . '").innerHTML="<span class=\'badge text-bg-warning\'>Refunded</span>";}'
-            . 'else{msg.innerHTML="<span class=\'text-danger\'>"+(d.message||"Error")+"</span>";}'
+            // com_ajax omata odgovor u {success,message,data}; top-level success je true cak i kad je refund odbijen
+            . 'var r=d;if(d&&d.data!==undefined&&d.data!==null){r=d.data;}if(Array.isArray(r)){r=r[0];}r=r||{};'
+            . 'if(d&&d.success===false&&!r.message){r={success:false,message:d.message};}'
+            . 'if(r.success===true){msg.innerHTML="<span class=\'text-success\'>"+r.message+"</span>";'
+            . 'setTimeout(function(){window.location.reload();},1200);}'
+            . 'else{msg.innerHTML="<span class=\'text-danger\'>"+(r.message||"Error")+"</span>";}'
             . '})'
             . '.catch(function(){'
             . 'btn.disabled=false;btn.innerHTML="&#8617; Refund";'
@@ -869,90 +1154,67 @@ final class RaiAccept extends CMSPlugin implements DatabaseAwareInterface
             return ['success' => false, 'message' => 'Invalid token'];
         }
 
-        $orderId    = (int)   ($body['orderId']    ?? 0);
-        $paymentId  = (int)   ($body['paymentId']  ?? 0);
-        $raiOrderId = trim(   ($body['raiOrderId'] ?? ''));
-        $raiTransId = trim(   ($body['raiTransId'] ?? ''));
-        $amount     = (float) ($body['amount']     ?? 0);
-        $currency   = strtoupper(trim($body['currency'] ?? ''));
+        // Iz request body-a uzimamo samo orderId i iznos.
+        // Sve ostalo (RaiAccept order/transakcija, payment metoda, valuta) dolazi iz baze.
+        $orderId = (int)   ($body['orderId'] ?? 0);
+        $amount  = (float) ($body['amount']  ?? 0);
 
-        if ($orderId < 1 || empty($raiOrderId) || empty($raiTransId) || $amount <= 0 || empty($currency)) {
+        if ($orderId < 1 || $amount <= 0) {
             return ['success' => false, 'message' => 'Invalid parameters'];
         }
 
+        $ctx = $this->loadOrderContext($orderId);
+
+        if ($ctx === null) {
+            return ['success' => false, 'message' => 'Not a RaiAccept order'];
+        }
+
+        $raiOrderId = $ctx['raiOrderId'];
+        $raiTransId = (string) ($ctx['rai']['rai_transaction_id'] ?? '');
+        $paymentId  = $ctx['pid'];
+
+        if ($raiTransId === '') {
+            return ['success' => false, 'message' => 'Transaction ID missing'];
+        }
+
         try {
-            // Dohvatamo kredencijale direktno iz baze
-            $credentials = $this->getCredentialsFromDb($paymentId);
+            // Ukupan iznos i valuta ordera (isti izvor koji je poslat RaiAccept-u pri checkoutu)
+            $expected    = ShopHelper::getOrderAmount($orderId);
+            $totalAmount = round((float) $expected['total'], 2);
+            $currency    = strtoupper((string) $expected['currency']);
 
-            // Validacija amount-a prema stvarnom iznosu u bazi
-            // Sprječava slanje većeg iznosa od originalnog ili već refundiranog
-            $db = \Joomla\CMS\Factory::getContainer()->get(\Joomla\Database\DatabaseInterface::class);
-
-            // Provjera da order pripada ovom payment ID-u (sprječava IDOR)
-            $orderPaymentId = (int) $db->setQuery(
-                $db->getQuery(true)
-                   ->select('payment_id')
-                   ->from('#__phocacart_orders')
-                   ->where('id = ' . $orderId)
-            )->loadResult();
-
-            if ($orderPaymentId !== $paymentId) {
-                return ['success' => false, 'message' => 'Order/payment mismatch'];
-            }
-
-            $totalAmount = (float) $db->setQuery(
-                $db->getQuery(true)
-                   ->select('t.amount_currency')
-                   ->from('#__phocacart_order_total AS t')
-                   ->where('t.order_id = ' . $orderId)
-                   ->where('t.type = ' . $db->quote('brutto'))
-            )->loadResult();
-
-            if ($totalAmount <= 0) {
-                $totalAmount = (float) $db->setQuery(
-                    $db->getQuery(true)
-                       ->select('t.amount')
-                       ->from('#__phocacart_order_total AS t')
-                       ->where('t.order_id = ' . $orderId)
-                       ->where('t.type = ' . $db->quote('brutto'))
-                )->loadResult();
-            }
-
-            $paymentDataCheck = ShopHelper::getPaymentData($orderId);
-            $raiDataCheck     = $paymentDataCheck[$this->name] ?? [];
-            $alreadyRefunded  = (float) ($raiDataCheck['rai_refunded_amount'] ?? 0);
-            $maxRefundable    = round($totalAmount - $alreadyRefunded, 2);
+            // Sprjecava refund veci od iznosa ordera umanjenog za vec refundirano
+            $alreadyRefunded = (float) ($ctx['rai']['rai_refunded_amount'] ?? 0);
+            $maxRefundable   = round($totalAmount - $alreadyRefunded, 2);
 
             if ($amount > $maxRefundable + 0.01) {
                 return ['success' => false, 'message' => 'Refund amount exceeds available amount (' . $maxRefundable . ' ' . $currency . ')'];
             }
 
-            $apiHelper   = new ApiHelper($credentials);
-            $authToken   = $apiHelper->authenticate();
+            $apiHelper = new ApiHelper($this->getCredentialsFromDb($paymentId));
+            $authToken = $apiHelper->authenticate();
 
-            $result      = $apiHelper->refund($authToken, $raiOrderId, $raiTransId, $amount, $currency);
-            $refundTxId  = $result['transactionId'] ?? '';
+            $result     = $apiHelper->refund($authToken, $raiOrderId, $raiTransId, $amount, $currency);
+            $refundTxId = (string) ($result['transactionId'] ?? '');
 
-            // Ažuriramo params_payment
-            $paymentData = ShopHelper::getPaymentData($orderId);
-            $raiData     = $paymentData[$this->name] ?? [];
-            $newRefunded = round((float)($raiData['rai_refunded_amount'] ?? 0) + $amount, 2);
+            // Idempotentno: ako je webhook za ovaj refund vec stigao i obradio ga,
+            // recordRefund vraca false i status ne diramo ponovo (nema duplog emaila).
+            $isNew = $this->recordRefund($orderId, $refundTxId, $amount);
 
-            ShopHelper::saveInternalData($orderId, [
-                'rai_refunded_amount' => $newRefunded,
-                'rai_refund_trans_id' => $refundTxId,
-            ], $this->name);
+            if ($isNew) {
+                $pd          = ShopHelper::getPaymentData($orderId);
+                $newRefunded = round((float) (($pd[$this->name]['rai_refunded_amount'] ?? 0)), 2);
 
-            $statuses = $this->getOrderStatuses($paymentId);
-            $statusId = ($newRefunded < $totalAmount)
-                ? $statuses['part_refunded']
-                : $statuses['refunded'];
-            $statusLabel = ($newRefunded < $totalAmount) ? 'PARTIALLY REFUNDED' : 'REFUNDED';
+                $statuses    = $this->getOrderStatuses($paymentId);
+                $isPartial   = $newRefunded < $totalAmount - 0.01;
+                $statusId    = $isPartial ? $statuses['part_refunded'] : $statuses['refunded'];
+                $statusLabel = $isPartial ? 'PARTIALLY REFUNDED' : 'REFUNDED';
 
-            ShopHelper::setOrderStatus($orderId, $statusId, $statusLabel);
+                ShopHelper::setOrderStatus($orderId, $statusId, $statusLabel);
 
-            \PhocacartLog::add(1, 'Payment - RaiAccept - REFUND', $orderId,
-                'Admin refund: ' . $amount . ' ' . $currency . ' | TX: ' . $refundTxId);
+                \PhocacartLog::add(1, 'Payment - RaiAccept - REFUND', $orderId,
+                    'Admin refund: ' . $amount . ' ' . $currency . ' | TX: ' . $refundTxId);
+            }
 
             return [
                 'success' => true,
